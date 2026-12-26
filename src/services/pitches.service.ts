@@ -1,0 +1,629 @@
+import { Db, ObjectId } from "mongodb";
+import { HttpError } from "../validators/common.js";
+import type {
+  CreatePitchBody,
+  UpdatePitchBody,
+  RequestActionBody,
+  SubmitJoinRequestBody,
+  AssignSupervisorBody,
+} from "../validators/pitches.validator.js";
+
+const MEMBER_LOOKUP_STAGES = [
+  {
+    $lookup: {
+      from: "user",
+      localField: "members.userId",
+      foreignField: "_id",
+      as: "memberUsers",
+    },
+  },
+  {
+    $addFields: {
+      members: {
+        $map: {
+          input: "$members",
+          as: "m",
+          in: {
+            $let: {
+              vars: {
+                matchedUser: {
+                  $arrayElemAt: [
+                    {
+                      $filter: {
+                        input: "$memberUsers",
+                        cond: { $eq: ["$$this._id", "$$m.userId"] },
+                      },
+                    },
+                    0,
+                  ],
+                },
+              },
+              in: {
+                userId: "$$m.userId",
+                roleInTeam: "$$m.roleInTeam",
+                role: "$$m.role",
+                name: { $ifNull: ["$$m.name", "$$matchedUser.name"] },
+                email: { $ifNull: ["$$m.email", "$$matchedUser.email"] },
+                image: { $ifNull: ["$$m.image", "$$matchedUser.image"] },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  { $project: { memberUsers: 0 } },
+];
+
+export async function createPitch(db: Db, body: CreatePitchBody) {
+  const pitchesCollection = db.collection("pitches");
+
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+  const newPitch = {
+    title: body.title,
+    description: body.description,
+    category: body.category,
+    requiredSkills: body.requiredSkills || [],
+    createdBy: new ObjectId(body.createdBy),
+    creatorRole: body.creatorRole || "STUDENT",
+    members: [
+      {
+        userId: new ObjectId(body.createdBy),
+        roleInTeam: body.roleInTeam || "Lead Developer",
+      },
+    ],
+    joinRequests: [],
+    supervisorId: null,
+    supervisionStatus: "UNASSIGNED",
+    status: "MATCHING",
+    expiresAt,
+    isFinalized: false,
+    workspaceId: null,
+    createdAt: now,
+  };
+
+  const result = await pitchesCollection.insertOne(newPitch);
+  return { success: true, insertedId: result.insertedId };
+}
+
+export async function getPitches(db: Db, query: Record<string, string | undefined>, page: number, limit: number) {
+  const { category, search, status } = query;
+  const skip = (page - 1) * limit;
+
+  const matchQuery: Record<string, unknown> = {};
+  if (status) matchQuery.status = status;
+  if (category && category !== "All") matchQuery.category = category;
+  if (search) {
+    matchQuery.$or = [
+      { title: { $regex: search, $options: "i" } },
+      { description: { $regex: search, $options: "i" } },
+      { requiredSkills: { $elemMatch: { $regex: search, $options: "i" } } },
+    ];
+  }
+
+  const pitchesCollection = db.collection("pitches");
+
+  const result = await pitchesCollection
+    .aggregate([
+      { $match: matchQuery },
+      { $sort: { createdAt: -1 } },
+      ...MEMBER_LOOKUP_STAGES,
+      {
+        $facet: {
+          metadata: [{ $count: "total" }],
+          data: [{ $skip: skip }, { $limit: limit }],
+        },
+      },
+    ])
+    .toArray();
+
+  const total = result[0]?.metadata?.[0]?.total || 0;
+  const totalPages = Math.ceil(total / limit);
+  const pitches = result[0]?.data || [];
+
+  return {
+    success: true,
+    total,
+    totalPages,
+    currentPage: page,
+    count: pitches.length,
+    data: pitches,
+  };
+}
+
+export async function getUserPitches(db: Db, userId: string) {
+  const userObjectId = new ObjectId(userId);
+  const pitchesCollection = db.collection("pitches");
+
+  const pitches = await pitchesCollection
+    .find({
+      $or: [{ createdBy: userObjectId }, { "members.userId": userObjectId }],
+    })
+    .sort({ createdAt: -1 })
+    .toArray();
+
+  return pitches;
+}
+
+export async function getUserJoinRequests(
+  db: Db,
+  userId: string,
+  q: string | undefined,
+  status: string | undefined,
+  category: string | undefined,
+  page: number,
+  limit: number
+) {
+  const userObjectId = new ObjectId(userId);
+  const pitchesCollection = db.collection("pitches");
+
+  const pitches = await pitchesCollection
+    .find({
+      joinRequests: {
+        $elemMatch: {
+          $or: [{ userId: userObjectId }, { userId }],
+        },
+      },
+    })
+    .toArray();
+
+  let myApplications: Array<Record<string, unknown>> = [];
+
+  for (const pitch of pitches) {
+    if (Array.isArray(pitch.joinRequests)) {
+      for (const reqObj of pitch.joinRequests) {
+        const reqUserId = reqObj.userId ? reqObj.userId.toString() : null;
+        if (reqUserId === userId.toString()) {
+          myApplications.push({
+            requestId: reqObj._id ? reqObj._id.toString() : null,
+            pitchId: pitch._id ? pitch._id.toString() : null,
+            pitchTitle: pitch.title || "",
+            category: pitch.category || "General",
+            pitchStatus: pitch.status,
+            role: reqObj.role || "",
+            message: reqObj.message || "",
+            status: reqObj.status || "PENDING",
+            createdAt: reqObj.createdAt,
+          });
+        }
+      }
+    }
+  }
+
+  if (status && status !== "ALL") {
+    myApplications = myApplications.filter(
+      (item) => String(item.status).toUpperCase() === status.toUpperCase()
+    );
+  }
+
+  if (category && category !== "ALL") {
+    myApplications = myApplications.filter(
+      (item) => String(item.category).toLowerCase() === category.toLowerCase()
+    );
+  }
+
+  if (q && q.trim() !== "") {
+    const queryLower = q.toLowerCase().trim();
+    myApplications = myApplications.filter(
+      (item) =>
+        String(item.pitchTitle).toLowerCase().includes(queryLower) ||
+        String(item.role).toLowerCase().includes(queryLower) ||
+        String(item.message).toLowerCase().includes(queryLower)
+    );
+  }
+
+  myApplications.sort(
+    (a, b) => new Date(String(b.createdAt || 0)).getTime() - new Date(String(a.createdAt || 0)).getTime()
+  );
+
+  const total = myApplications.length;
+  const totalPages = Math.ceil(total / limit) || 1;
+  const startIndex = (page - 1) * limit;
+  const paginatedData = myApplications.slice(startIndex, startIndex + limit);
+
+  return {
+    success: true,
+    total,
+    totalPages,
+    currentPage: page,
+    limit,
+    count: paginatedData.length,
+    data: paginatedData,
+  };
+}
+
+export async function getOwnerJoinRequests(db: Db, ownerId: string, status: string | undefined) {
+  const matchStatus = status ? status.toUpperCase() : null;
+  const pitchesCollection = db.collection("pitches");
+
+  const incomingRequests = await pitchesCollection
+    .aggregate([
+      { $match: { createdBy: new ObjectId(ownerId) } },
+      { $unwind: "$joinRequests" },
+      ...(matchStatus ? [{ $match: { "joinRequests.status": matchStatus } }] : []),
+      {
+        $project: {
+          _id: "$joinRequests._id",
+          userId: "$joinRequests.userId",
+          applicantName: "$joinRequests.applicantName",
+          applicantEmail: "$joinRequests.applicantEmail",
+          role: "$joinRequests.role",
+          message: "$joinRequests.message",
+          status: "$joinRequests.status",
+          createdAt: "$joinRequests.createdAt",
+          pitchId: "$_id",
+          pitchTitle: "$title",
+          pitchCategory: "$category",
+        },
+      },
+    ])
+    .toArray();
+
+  return { success: true, count: incomingRequests.length, data: incomingRequests };
+}
+
+export async function getPitchById(db: Db, id: string) {
+  const queryId = new ObjectId(id);
+  const pitchesCollection = db.collection("pitches");
+
+  const pitches = await pitchesCollection
+    .aggregate([
+      { $match: { $or: [{ _id: queryId }, { workspaceId: queryId }] } },
+      ...MEMBER_LOOKUP_STAGES,
+    ])
+    .toArray();
+
+  if (!pitches || pitches.length === 0) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  return pitches[0];
+}
+
+export async function updatePitch(db: Db, id: string, body: UpdatePitchBody) {
+  const parsedSkills = Array.isArray(body.requiredSkills)
+    ? body.requiredSkills
+    : String(body.requiredSkills || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const pitchesCollection = db.collection("pitches");
+
+  const result = await pitchesCollection.updateOne(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        title: body.title,
+        description: body.description,
+        category: body.category,
+        requiredSkills: parsedSkills,
+        updatedAt: new Date(),
+      },
+    }
+  );
+
+  return { success: true, modifiedCount: result.modifiedCount };
+}
+
+export async function deletePitch(db: Db, id: string) {
+  const pitchesCollection = db.collection("pitches");
+  const result = await pitchesCollection.deleteOne({ _id: new ObjectId(id) });
+
+  if (result.deletedCount === 0) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  return { success: true, message: "Pitch deleted successfully" };
+}
+
+export async function finalizePitch(db: Db, id: string) {
+  const pitchesCollection = db.collection("pitches");
+  const workspacesCollection = db.collection("workspaces");
+
+  const pitch = await pitchesCollection.findOne({ _id: new ObjectId(id) });
+  if (!pitch) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  const workspaceDoc = {
+    pitchId: pitch._id,
+    title: pitch.title,
+    members: pitch.members,
+    kanbanLanes: {
+      backlog: [],
+      todo: [],
+      inReview: [],
+      done: [],
+    },
+    createdAt: new Date(),
+  };
+
+  const workspaceResult = await workspacesCollection.insertOne(workspaceDoc);
+
+  await pitchesCollection.updateOne(
+    { _id: new ObjectId(id) },
+    {
+      $set: {
+        isFinalized: true,
+        status: "ACTIVE",
+        workspaceId: workspaceResult.insertedId,
+      },
+    }
+  );
+
+  return { success: true, workspaceId: workspaceResult.insertedId };
+}
+
+export async function requestAction(db: Db, id: string, body: RequestActionBody) {
+  const pitchesCollection = db.collection("pitches");
+
+  const pitch = await pitchesCollection.findOne({ _id: new ObjectId(id) });
+  if (!pitch) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  const targetRequest = (pitch.joinRequests || []).find(
+    (r: { _id: ObjectId }) => r._id.toString() === body.requestId
+  );
+  if (!targetRequest) {
+    throw new HttpError("Request not found", 404, { success: false, error: "Request not found" });
+  }
+
+  if (body.action === "ACCEPTED") {
+    await pitchesCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $push: {
+          members: {
+            userId: new ObjectId(targetRequest.userId),
+            roleInTeam: body.roleInTeam || targetRequest.role || "Developer",
+          } as never,
+        },
+        $set: { "joinRequests.$[elem].status": "ACCEPTED" },
+      },
+      { arrayFilters: [{ "elem._id": targetRequest._id }] }
+    );
+  } else {
+    await pitchesCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { "joinRequests.$[elem].status": "REJECTED" } },
+      { arrayFilters: [{ "elem._id": targetRequest._id }] }
+    );
+  }
+
+  return { success: true, action: body.action };
+}
+
+export async function submitJoinRequest(db: Db, pitchId: string, body: SubmitJoinRequestBody) {
+  const pitchesCollection = db.collection("pitches");
+
+  const pitch = await pitchesCollection.findOne({ _id: new ObjectId(pitchId) });
+  if (!pitch) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  const isMember = (pitch.members || []).some(
+    (m: { userId: ObjectId }) => m.userId.toString() === body.userId!.toString()
+  );
+  if (isMember) {
+    throw new HttpError("You are already a member of this pitch!", 400, {
+      success: false,
+      error: "You are already a member of this pitch!",
+    });
+  }
+
+  const existingRequest = (pitch.joinRequests || []).find(
+    (r: { userId: ObjectId }) => r.userId.toString() === body.userId!.toString()
+  );
+  if (existingRequest) {
+    throw new HttpError("You have already applied for this pitch!", 400, {
+      success: false,
+      error: "You have already applied for this pitch!",
+    });
+  }
+
+  const newRequest = {
+    _id: new ObjectId(),
+    userId: new ObjectId(body.userId),
+    applicantName: body.name || body.applicantName || "Unknown Student",
+    applicantEmail: body.email || body.applicantEmail || "No email provided",
+    role: body.role || "Developer",
+    message: body.message || "",
+    status: "PENDING",
+    createdAt: new Date(),
+  };
+
+  await pitchesCollection.updateOne(
+    { _id: new ObjectId(pitchId) },
+    { $push: { joinRequests: newRequest as never } }
+  );
+
+  return { success: true, message: "Join request submitted successfully!" };
+}
+
+export async function getJoinRequests(db: Db, pitchId: string, status: string | undefined) {
+  const pitchesCollection = db.collection("pitches");
+  const pitch = await pitchesCollection.findOne({ _id: new ObjectId(pitchId) });
+
+  if (!pitch) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  let requests = pitch.joinRequests || [];
+  if (status) {
+    requests = requests.filter(
+      (r: { status: string }) => r.status === status.toUpperCase()
+    );
+  }
+
+  return {
+    success: true,
+    pitchTitle: pitch.title,
+    count: requests.length,
+    data: requests,
+  };
+}
+
+export async function acceptJoinRequest(db: Db, pitchId: string, requestId: string) {
+  const pitchesCollection = db.collection("pitches");
+  const usersCollection = db.collection("user");
+
+  const pitch = await pitchesCollection.findOne({
+    _id: new ObjectId(pitchId),
+    "joinRequests._id": new ObjectId(requestId),
+  });
+
+  if (!pitch) {
+    throw new HttpError("Pitch or Request not found", 404, {
+      success: false,
+      error: "Pitch or Request not found",
+    });
+  }
+
+  const requestObj = (pitch.joinRequests || []).find(
+    (r: { _id: ObjectId }) => r._id.toString() === requestId
+  );
+
+  if (!requestObj) {
+    throw new HttpError("Request object not found", 404, {
+      success: false,
+      error: "Request object not found",
+    });
+  }
+
+  if (requestObj.status === "ACCEPTED") {
+    throw new HttpError("Request already accepted", 400, {
+      success: false,
+      error: "Request already accepted",
+    });
+  }
+
+  const user = await usersCollection.findOne({ _id: new ObjectId(requestObj.userId) });
+
+  const memberData = {
+    _id: new ObjectId(),
+    userId: new ObjectId(requestObj.userId),
+    name: user?.name || requestObj.applicantName || "Unknown",
+    email: user?.email || requestObj.applicantEmail || "No email",
+    roleInTeam: requestObj.role || "Member",
+    joinedAt: new Date(),
+  };
+
+  await pitchesCollection.updateOne(
+    {
+      _id: new ObjectId(pitchId),
+      "joinRequests._id": new ObjectId(requestId),
+    },
+    {
+      $set: { "joinRequests.$.status": "ACCEPTED" },
+      $push: { members: memberData as never },
+    }
+  );
+
+  return {
+    success: true,
+    message: "Join request accepted successfully",
+    member: memberData,
+  };
+}
+
+export async function removeMember(db: Db, pitchId: string, memberUserId: string) {
+  const pitchesCollection = db.collection("pitches");
+
+  const result = await pitchesCollection.updateOne(
+    { _id: new ObjectId(pitchId) },
+    {
+      $pull: {
+        members: {
+          $or: [{ userId: new ObjectId(memberUserId) }, { userId: memberUserId }],
+        },
+      } as never,
+    }
+  );
+
+  if (result.modifiedCount === 0) {
+    throw new HttpError("Member not found or already removed", 404, {
+      success: false,
+      error: "Member not found or already removed",
+    });
+  }
+
+  return { success: true, message: "Member removed successfully" };
+}
+
+export async function assignSupervisor(
+  db: Db,
+  id: string,
+  body: AssignSupervisorBody
+) {
+  const pitchesCollection = db.collection("pitches");
+
+  let updateDoc: Record<string, unknown>;
+
+  if (!body.supervisorId) {
+    updateDoc = {
+      $set: {
+        supervisorId: null,
+        supervisionStatus: "UNASSIGNED",
+        supervisorDetails: null,
+        updatedAt: new Date(),
+      },
+    };
+  } else {
+    updateDoc = {
+      $set: {
+        supervisorId: new ObjectId(body.supervisorId),
+        supervisionStatus: "ASSIGNED",
+        supervisorDetails: { name: body.name, email: body.email },
+        updatedAt: new Date(),
+      },
+    };
+  }
+
+  const result = await pitchesCollection.updateOne({ _id: new ObjectId(id) }, updateDoc);
+
+  if (result.matchedCount === 0) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  if (result.modifiedCount === 0) {
+    throw new HttpError("Failed to update supervisor", 400, {
+      success: false,
+      error: "Failed to update supervisor",
+    });
+  }
+
+  return {
+    success: true,
+    message: body.supervisorId ? "Supervisor assigned successfully!" : "Supervisor unassigned successfully!",
+    status: body.supervisorId ? "ASSIGNED" : "UNASSIGNED",
+  };
+}
+
+export async function deleteJoinRequest(db: Db, pitchId: string, requestId: string) {
+  const pitchesCollection = db.collection("pitches");
+
+  const result = await pitchesCollection.updateOne(
+    { _id: new ObjectId(pitchId) },
+    {
+      $pull: {
+        joinRequests: { _id: new ObjectId(requestId) },
+      } as never,
+    }
+  );
+
+  if (result.modifiedCount === 0) {
+    throw new HttpError("Request not found or already deleted", 404, {
+      success: false,
+      error: "Request not found or already deleted",
+    });
+  }
+
+  return {
+    success: true,
+    message: "Join request cancelled/deleted successfully",
+  };
+}
