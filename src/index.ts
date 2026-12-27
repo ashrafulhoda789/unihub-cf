@@ -11,6 +11,7 @@ import { workspacesRoute } from "./routes/workspaces.route.js";
 import { tasksRoute } from "./routes/tasks.route.js";
 import { curriculumRoute } from "./routes/curriculum.route.js";
 import { classroomRoute } from "./routes/classroom.route.js";
+import { chatRoute } from "./routes/chat.route.js";
 
 const app = new Hono();
 
@@ -21,6 +22,7 @@ app.route("/health", healthRoute);
 app.route("/api/users", usersRoute);
 app.route("/api/pitches", pitchesRoute);
 app.route("/api/workspaces", workspacesRoute);
+app.route("/api/workspaces", chatRoute);
 app.route("/api/tasks", tasksRoute);
 app.route("/api/curriculum-resources", curriculumRoute);
 app.route("/api/classroom-resources", classroomRoute);
