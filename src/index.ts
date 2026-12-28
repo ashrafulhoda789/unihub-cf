@@ -33,3 +33,6 @@ const port = env.PORT;
 serve({ fetch: app.fetch, port }, () => {
   console.log(`Hono server running on http://localhost:${port}`);
 });
+
+
+export default app;
