@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { ObjectId } from "mongodb";
 import { HttpError, readJsonBody, parsePagination, toValidObjectId } from "../validators/common.js";
 import {
   parseCreatePitchBody,
@@ -25,6 +26,7 @@ import {
   removeMember,
   assignSupervisor,
   deleteJoinRequest,
+  getUserJoinRequestStatus,
 } from "../services/pitches.service.js";
 
 export const pitchesRoute = new Hono();
@@ -130,16 +132,61 @@ pitchesRoute.patch("/:id/request-action", async (c: Context) => {
   return c.json(await requestAction(db, pitchId, parsed));
 });
 
+// GET CURRENT USER'S JOIN REQUEST STATUS FOR A PITCH
+pitchesRoute.get("/:id/join-request/status", async (c: Context) => {
+  const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", {
+    success: false,
+    error: "Invalid Pitch ID",
+  });
+
+  const userId =
+    c.req.header("x-user-id")?.trim() || c.req.query("userId")?.trim() || "";
+
+  if (!userId || userId === "undefined") {
+    return c.json({ success: false, status: null, error: "Unauthorized" }, 401);
+  }
+
+  if (!ObjectId.isValid(userId)) {
+    return c.json({ success: false, status: null, error: "Invalid User ID" }, 400);
+  }
+
+  const db = await getDb();
+  const result = await getUserJoinRequestStatus(db, pitchId, userId);
+  return c.json(result);
+});
+
 // SUBMIT JOIN REQUEST
 pitchesRoute.post("/:id/join-request", async (c: Context) => {
-  const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID or User ID", {
+  const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", {
     success: false,
-    error: "Invalid Pitch ID or User ID",
+    error: "Invalid Pitch ID",
   });
+
   const body = await readJsonBody<Record<string, unknown>>(c);
   const parsed = parseSubmitJoinRequestBody(body);
   const db = await getDb();
-  return c.json(await submitJoinRequest(db, pitchId, parsed));
+
+  try {
+    const result = await submitJoinRequest(db, pitchId, parsed);
+    return c.json(result);
+  } catch (err: unknown) {
+    if (err instanceof HttpError) {
+      const httpErr = err as HttpError & {
+        status?: number;
+        payload?: Record<string, unknown>;
+      };
+      const status = (httpErr.status ?? 400) as 400 | 404 | 409;
+      return c.json(
+        {
+          success: false,
+          error: err.message,
+          ...(httpErr.payload ?? {}),
+        },
+        status
+      );
+    }
+    throw err;
+  }
 });
 
 // GET ALL JOIN REQUESTS FOR A SINGLE PITCH

@@ -8,6 +8,8 @@ import type {
   AssignSupervisorBody,
 } from "../validators/pitches.validator.js";
 
+export type PitchJoinRequestStatus = "PENDING" | "ACCEPTED" | "REJECTED";
+
 const MEMBER_LOOKUP_STAGES = [
   {
     $lookup: {
@@ -88,7 +90,12 @@ export async function createPitch(db: Db, body: CreatePitchBody) {
   return { success: true, insertedId: result.insertedId };
 }
 
-export async function getPitches(db: Db, query: Record<string, string | undefined>, page: number, limit: number) {
+export async function getPitches(
+  db: Db,
+  query: Record<string, string | undefined>,
+  page: number,
+  limit: number
+) {
   const { category, search, status } = query;
   const skip = (page - 1) * limit;
 
@@ -145,6 +152,66 @@ export async function getUserPitches(db: Db, userId: string) {
     .toArray();
 
   return pitches;
+}
+
+export async function getUserJoinRequestStatus(
+  db: Db,
+  pitchId: string,
+  userId: string
+): Promise<{
+  success: boolean;
+  status: PitchJoinRequestStatus | null;
+  role?: string;
+}> {
+  const pitchesCollection = db.collection("pitches");
+  const pitch = await pitchesCollection.findOne(
+    { _id: new ObjectId(pitchId) },
+    { projection: { members: 1, joinRequests: 1 } }
+  );
+
+  if (!pitch) {
+    throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  const userIdStr = String(userId);
+
+  const isMember = Array.isArray(pitch.members)
+    ? pitch.members.some(
+        (m: { userId?: ObjectId | string }) => String(m?.userId ?? "") === userIdStr
+      )
+    : false;
+
+  if (isMember) {
+    return { success: true, status: "ACCEPTED" };
+  }
+
+  const matchingRequests = Array.isArray(pitch.joinRequests)
+    ? pitch.joinRequests
+        .filter(
+          (r: { userId?: ObjectId | string }) => String(r?.userId ?? "") === userIdStr
+        )
+        .sort(
+          (
+            a: { createdAt?: Date | string },
+            b: { createdAt?: Date | string }
+          ) =>
+            new Date(String(b?.createdAt || 0)).getTime() -
+            new Date(String(a?.createdAt || 0)).getTime()
+        )
+    : [];
+
+  if (matchingRequests.length === 0) {
+    return { success: true, status: null };
+  }
+
+  const latest = matchingRequests[0] as { status?: string; role?: string };
+  const normalizedStatus = String(latest.status || "PENDING").toUpperCase() as PitchJoinRequestStatus;
+
+  return {
+    success: true,
+    status: normalizedStatus,
+    role: latest.role || "",
+  };
 }
 
 export async function getUserJoinRequests(
@@ -215,7 +282,9 @@ export async function getUserJoinRequests(
   }
 
   myApplications.sort(
-    (a, b) => new Date(String(b.createdAt || 0)).getTime() - new Date(String(a.createdAt || 0)).getTime()
+    (a, b) =>
+      new Date(String(b.createdAt || 0)).getTime() -
+      new Date(String(a.createdAt || 0)).getTime()
   );
 
   const total = myApplications.length;
@@ -234,7 +303,11 @@ export async function getUserJoinRequests(
   };
 }
 
-export async function getOwnerJoinRequests(db: Db, ownerId: string, status: string | undefined) {
+export async function getOwnerJoinRequests(
+  db: Db,
+  ownerId: string,
+  status: string | undefined
+) {
   const matchStatus = status ? status.toUpperCase() : null;
   const pitchesCollection = db.collection("pitches");
 
@@ -373,17 +446,27 @@ export async function requestAction(db: Db, id: string, body: RequestActionBody)
   }
 
   if (body.action === "ACCEPTED") {
+    const alreadyMember = (pitch.members || []).some(
+      (m: { userId: ObjectId }) =>
+        String(m.userId) === String(targetRequest.userId)
+    );
+
+    const updateOps: Record<string, unknown> = {
+      $set: { "joinRequests.$[elem].status": "ACCEPTED" },
+    };
+
+    if (!alreadyMember) {
+      updateOps.$push = {
+        members: {
+          userId: new ObjectId(targetRequest.userId),
+          roleInTeam: body.roleInTeam || targetRequest.role || "Developer",
+        },
+      };
+    }
+
     await pitchesCollection.updateOne(
       { _id: new ObjectId(id) },
-      {
-        $push: {
-          members: {
-            userId: new ObjectId(targetRequest.userId),
-            roleInTeam: body.roleInTeam || targetRequest.role || "Developer",
-          } as never,
-        },
-        $set: { "joinRequests.$[elem].status": "ACCEPTED" },
-      },
+      updateOps as never,
       { arrayFilters: [{ "elem._id": targetRequest._id }] }
     );
   } else {
@@ -397,7 +480,11 @@ export async function requestAction(db: Db, id: string, body: RequestActionBody)
   return { success: true, action: body.action };
 }
 
-export async function submitJoinRequest(db: Db, pitchId: string, body: SubmitJoinRequestBody) {
+export async function submitJoinRequest(
+  db: Db,
+  pitchId: string,
+  body: SubmitJoinRequestBody
+) {
   const pitchesCollection = db.collection("pitches");
 
   const pitch = await pitchesCollection.findOne({ _id: new ObjectId(pitchId) });
@@ -405,24 +492,42 @@ export async function submitJoinRequest(db: Db, pitchId: string, body: SubmitJoi
     throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
   }
 
+  if (pitch.isFinalized === true) {
+    throw new HttpError("Team recruitment is locked for this pitch!", 400, {
+      success: false,
+      error: "Team recruitment is locked for this pitch!",
+    });
+  }
+
+  const userIdStr = String(body.userId);
+
   const isMember = (pitch.members || []).some(
-    (m: { userId: ObjectId }) => m.userId.toString() === body.userId!.toString()
+    (m: { userId: ObjectId }) => String(m.userId) === userIdStr
   );
   if (isMember) {
-    throw new HttpError("You are already a member of this pitch!", 400, {
+    throw new HttpError("You are already a member of this pitch!", 409, {
       success: false,
+      alreadyApplied: true,
+      status: "ACCEPTED",
       error: "You are already a member of this pitch!",
     });
   }
 
   const existingRequest = (pitch.joinRequests || []).find(
-    (r: { userId: ObjectId }) => r.userId.toString() === body.userId!.toString()
+    (r: { userId: ObjectId; status?: string }) => String(r.userId) === userIdStr
   );
   if (existingRequest) {
-    throw new HttpError("You have already applied for this pitch!", 400, {
-      success: false,
-      error: "You have already applied for this pitch!",
-    });
+    const status = String(existingRequest.status || "PENDING").toUpperCase();
+    throw new HttpError(
+      `You have already applied for this pitch (${status.toLowerCase()})!`,
+      409,
+      {
+        success: false,
+        alreadyApplied: true,
+        status,
+        error: `You have already applied for this pitch (${status.toLowerCase()})!`,
+      }
+    );
   }
 
   const newRequest = {
@@ -432,7 +537,7 @@ export async function submitJoinRequest(db: Db, pitchId: string, body: SubmitJoi
     applicantEmail: body.email || body.applicantEmail || "No email provided",
     role: body.role || "Developer",
     message: body.message || "",
-    status: "PENDING",
+    status: "PENDING" as PitchJoinRequestStatus,
     createdAt: new Date(),
   };
 
@@ -441,10 +546,18 @@ export async function submitJoinRequest(db: Db, pitchId: string, body: SubmitJoi
     { $push: { joinRequests: newRequest as never } }
   );
 
-  return { success: true, message: "Join request submitted successfully!" };
+  return {
+    success: true,
+    status: "PENDING" as PitchJoinRequestStatus,
+    message: "Join request submitted successfully!",
+  };
 }
 
-export async function getJoinRequests(db: Db, pitchId: string, status: string | undefined) {
+export async function getJoinRequests(
+  db: Db,
+  pitchId: string,
+  status: string | undefined
+) {
   const pitchesCollection = db.collection("pitches");
   const pitch = await pitchesCollection.findOne({ _id: new ObjectId(pitchId) });
 
@@ -503,6 +616,10 @@ export async function acceptJoinRequest(db: Db, pitchId: string, requestId: stri
 
   const user = await usersCollection.findOne({ _id: new ObjectId(requestObj.userId) });
 
+  const alreadyMember = (pitch.members || []).some(
+    (m: { userId: ObjectId }) => String(m.userId) === String(requestObj.userId)
+  );
+
   const memberData = {
     _id: new ObjectId(),
     userId: new ObjectId(requestObj.userId),
@@ -512,15 +629,19 @@ export async function acceptJoinRequest(db: Db, pitchId: string, requestId: stri
     joinedAt: new Date(),
   };
 
+  const updateOps: Record<string, unknown> = {
+    $set: { "joinRequests.$.status": "ACCEPTED" },
+  };
+  if (!alreadyMember) {
+    updateOps.$push = { members: memberData };
+  }
+
   await pitchesCollection.updateOne(
     {
       _id: new ObjectId(pitchId),
       "joinRequests._id": new ObjectId(requestId),
     },
-    {
-      $set: { "joinRequests.$.status": "ACCEPTED" },
-      $push: { members: memberData as never },
-    }
+    updateOps as never
   );
 
   return {
@@ -598,7 +719,9 @@ export async function assignSupervisor(
 
   return {
     success: true,
-    message: body.supervisorId ? "Supervisor assigned successfully!" : "Supervisor unassigned successfully!",
+    message: body.supervisorId
+      ? "Supervisor assigned successfully!"
+      : "Supervisor unassigned successfully!",
     status: body.supervisorId ? "ASSIGNED" : "UNASSIGNED",
   };
 }
