@@ -4,19 +4,11 @@ import { getDb } from "../db/client.js";
 import { HttpError, readJsonBody, toValidObjectId } from "../validators/common.js";
 import { parseChatQuery, parseCreateMessageBody } from "../validators/chat.validator.js";
 import { createWorkspaceMessage, listWorkspaceMessages } from "../services/chat.service.js";
+import { requireAuth } from "../middleware/auth.js";
 
 export const chatRoute = new Hono();
 
-chatRoute.use("*", async (c, next) => {
-  const expectedSecret = (env as Record<string, unknown>).INTERNAL_API_SECRET;
-  if (typeof expectedSecret === "string" && expectedSecret.length > 0) {
-    const provided = c.req.header("x-internal-secret");
-    if (provided !== expectedSecret) {
-      throw new HttpError("Unauthorized", 401, { success: false, error: "Unauthorized" });
-    }
-  }
-  await next();
-});
+chatRoute.use("*", requireAuth);
 
 chatRoute.get("/:id/messages", async (c: Context) => {
   const workspaceId = toValidObjectId(c.req.param("id"), "Workspace ID", {

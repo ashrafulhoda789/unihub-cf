@@ -9,6 +9,7 @@ import {
   parseAssignSupervisorBody,
 } from "../validators/pitches.validator.js";
 import { getDb } from "../db/client.js";
+import { requireAuth, getAuthUser } from "../middleware/auth.js";
 import {
   createPitch,
   getPitches,
@@ -86,8 +87,9 @@ pitchesRoute.get("/owner/:ownerId/join-requests", async (c: Context) => {
     error: "Invalid Owner ID",
   });
   const status = c.req.query("status");
+  const { page, limit } = parsePagination(c);
   const db = await getDb();
-  return c.json(await getOwnerJoinRequests(db, ownerId, status));
+  return c.json(await getOwnerJoinRequests(db, ownerId, status, page, limit));
 });
 
 // GET SINGLE PITCH BY ID
@@ -98,38 +100,42 @@ pitchesRoute.get("/:id", async (c: Context) => {
 });
 
 // UPDATE PITCH DETAILS
-pitchesRoute.patch("/:id", async (c: Context) => {
+pitchesRoute.patch("/:id", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", { error: "Invalid Pitch ID" });
   const body = await readJsonBody<Record<string, unknown>>(c);
   const parsed = parseUpdatePitchBody(body);
   const db = await getDb();
-  return c.json(await updatePitch(db, pitchId, parsed));
+  const user = getAuthUser(c);
+  return c.json(await updatePitch(db, pitchId, parsed, user?.id, user?.role));
 });
 
 // DELETE PITCH BY ID
-pitchesRoute.delete("/:id", async (c: Context) => {
+pitchesRoute.delete("/:id", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", {
     success: false,
     error: "Invalid Pitch ID",
   });
   const db = await getDb();
-  return c.json(await deletePitch(db, pitchId));
+  const user = getAuthUser(c);
+  return c.json(await deletePitch(db, pitchId, user?.id, user?.role));
 });
 
 // FINALIZE TEAM & LOCK WORKSPACE
-pitchesRoute.patch("/:id/finalize", async (c: Context) => {
+pitchesRoute.patch("/:id/finalize", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", { error: "Invalid Pitch ID" });
   const db = await getDb();
-  return c.json(await finalizePitch(db, pitchId));
+  const user = getAuthUser(c);
+  return c.json(await finalizePitch(db, pitchId, user?.id, user?.role));
 });
 
 // ACCEPT / REJECT JOIN REQUEST
-pitchesRoute.patch("/:id/request-action", async (c: Context) => {
+pitchesRoute.patch("/:id/request-action", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", { error: "Invalid Pitch ID" });
   const body = await readJsonBody<Record<string, unknown>>(c);
   const parsed = parseRequestActionBody(body);
   const db = await getDb();
-  return c.json(await requestAction(db, pitchId, parsed));
+  const user = getAuthUser(c);
+  return c.json(await requestAction(db, pitchId, parsed, user?.id, user?.role));
 });
 
 // GET CURRENT USER'S JOIN REQUEST STATUS FOR A PITCH
@@ -196,12 +202,13 @@ pitchesRoute.get("/:id/join-requests", async (c: Context) => {
     error: "Invalid Pitch ID",
   });
   const status = c.req.query("status");
+  const { page, limit } = parsePagination(c);
   const db = await getDb();
-  return c.json(await getJoinRequests(db, pitchId, status));
+  return c.json(await getJoinRequests(db, pitchId, status, page, limit));
 });
 
 // ACCEPT JOIN REQUEST & SAVE NAME/EMAIL IN MEMBERS ARRAY
-pitchesRoute.patch("/:pitchId/join-requests/:requestId/accept", async (c: Context) => {
+pitchesRoute.patch("/:pitchId/join-requests/:requestId/accept", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("pitchId"), "ID format", {
     success: false,
     error: "Invalid ID format",
@@ -211,11 +218,12 @@ pitchesRoute.patch("/:pitchId/join-requests/:requestId/accept", async (c: Contex
     error: "Invalid ID format",
   });
   const db = await getDb();
-  return c.json(await acceptJoinRequest(db, pitchId, requestId));
+  const user = getAuthUser(c);
+  return c.json(await acceptJoinRequest(db, pitchId, requestId, user?.id, user?.role));
 });
 
 // REMOVE A MEMBER FROM A PITCH
-pitchesRoute.delete("/:pitchId/members/:memberUserId", async (c: Context) => {
+pitchesRoute.delete("/:pitchId/members/:memberUserId", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("pitchId"), "Pitch or User ID", {
     success: false,
     error: "Invalid Pitch or User ID",
@@ -225,11 +233,12 @@ pitchesRoute.delete("/:pitchId/members/:memberUserId", async (c: Context) => {
     error: "Invalid Pitch or User ID",
   });
   const db = await getDb();
-  return c.json(await removeMember(db, pitchId, memberUserId));
+  const user = getAuthUser(c);
+  return c.json(await removeMember(db, pitchId, memberUserId, user?.id, user?.role));
 });
 
 // ASSIGN / UNASSIGN SUPERVISOR
-pitchesRoute.patch("/:id/assign-supervisor", async (c: Context) => {
+pitchesRoute.patch("/:id/assign-supervisor", requireAuth, async (c: Context) => {
   const pitchId = toValidObjectId(c.req.param("id"), "Pitch ID", { error: "Invalid Pitch ID" });
   const body = await readJsonBody<Record<string, unknown>>(c);
   const parsed = parseAssignSupervisorBody(body);
@@ -240,7 +249,8 @@ pitchesRoute.patch("/:id/assign-supervisor", async (c: Context) => {
     });
   }
   const db = await getDb();
-  return c.json(await assignSupervisor(db, pitchId, parsed));
+  const user = getAuthUser(c);
+  return c.json(await assignSupervisor(db, pitchId, parsed, user?.id, user?.role));
 });
 
 // DELETE/CANCEL A JOIN REQUEST (For User)

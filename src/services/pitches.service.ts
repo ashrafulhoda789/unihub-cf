@@ -57,6 +57,31 @@ const MEMBER_LOOKUP_STAGES = [
   { $project: { memberUsers: 0 } },
 ];
 
+function isPitchOwner(pitch: Record<string, unknown>, userId: string): boolean {
+  return Boolean(pitch.createdBy && String(pitch.createdBy) === String(userId));
+}
+
+function isPitchSupervisor(pitch: Record<string, unknown>, userId: string): boolean {
+  return Boolean(pitch.supervisorId && String(pitch.supervisorId) === String(userId));
+}
+
+function isPitchLead(pitch: Record<string, unknown>, userId: string): boolean {
+  const members = pitch.members as Array<{ userId?: unknown; roleInTeam?: string }> | undefined;
+  return (members || []).some(
+    (m) => String(m.userId) === String(userId) && String(m.roleInTeam || "").toLowerCase() === "lead developer"
+  );
+}
+
+function isPitchAuthorized(pitch: unknown, userId: string, role?: string, requireLeadOrSupervisor = false): boolean {
+  if (role === "admin") return true;
+  const p = pitch as { createdBy?: unknown; supervisorId?: unknown; members?: Array<{ userId?: unknown; roleInTeam?: string }> };
+  if (isPitchOwner(p, userId)) return true;
+  if (requireLeadOrSupervisor) {
+    return isPitchLead(p, userId) || isPitchSupervisor(p, userId);
+  }
+  return false;
+}
+
 export async function createPitch(db: Db, body: CreatePitchBody) {
   const pitchesCollection = db.collection("pitches");
 
@@ -115,12 +140,15 @@ export async function getPitches(
   const result = await pitchesCollection
     .aggregate([
       { $match: matchQuery },
-      { $sort: { createdAt: -1 } },
-      ...MEMBER_LOOKUP_STAGES,
       {
         $facet: {
           metadata: [{ $count: "total" }],
-          data: [{ $skip: skip }, { $limit: limit }],
+          data: [
+            { $sort: { createdAt: -1 } },
+            { $skip: skip },
+            { $limit: limit },
+            ...MEMBER_LOOKUP_STAGES,
+          ],
         },
       },
     ])
@@ -224,73 +252,68 @@ export async function getUserJoinRequests(
   limit: number
 ) {
   const userObjectId = new ObjectId(userId);
+  const skip = (page - 1) * limit;
+  const matchStatus = status && status !== "ALL" ? status.toUpperCase() : null;
+  const matchCategory = category && category !== "ALL" ? category : null;
   const pitchesCollection = db.collection("pitches");
 
-  const pitches = await pitchesCollection
-    .find({
-      joinRequests: {
-        $elemMatch: {
-          $or: [{ userId: userObjectId }, { userId }],
-        },
-      },
-    })
-    .toArray();
+  const idMatch = {
+    $or: [{ "joinRequests.userId": userObjectId }, { "joinRequests.userId": userId }],
+  };
 
-  let myApplications: Array<Record<string, unknown>> = [];
+  const pipeline: Array<Record<string, unknown>> = [
+    { $match: idMatch },
+    { $unwind: "$joinRequests" },
+    { $match: idMatch },
+  ];
 
-  for (const pitch of pitches) {
-    if (Array.isArray(pitch.joinRequests)) {
-      for (const reqObj of pitch.joinRequests) {
-        const reqUserId = reqObj.userId ? reqObj.userId.toString() : null;
-        if (reqUserId === userId.toString()) {
-          myApplications.push({
-            requestId: reqObj._id ? reqObj._id.toString() : null,
-            pitchId: pitch._id ? pitch._id.toString() : null,
-            pitchTitle: pitch.title || "",
-            category: pitch.category || "General",
-            pitchStatus: pitch.status,
-            role: reqObj.role || "",
-            message: reqObj.message || "",
-            status: reqObj.status || "PENDING",
-            createdAt: reqObj.createdAt,
-          });
-        }
-      }
-    }
+  if (matchStatus) {
+    pipeline.push({
+      $match: { $expr: { $eq: [{ $toUpper: "$joinRequests.status" }, matchStatus] } },
+    });
   }
 
-  if (status && status !== "ALL") {
-    myApplications = myApplications.filter(
-      (item) => String(item.status).toUpperCase() === status.toUpperCase()
-    );
-  }
-
-  if (category && category !== "ALL") {
-    myApplications = myApplications.filter(
-      (item) => String(item.category).toLowerCase() === category.toLowerCase()
-    );
+  if (matchCategory) {
+    pipeline.push({ $match: { category: matchCategory } });
   }
 
   if (q && q.trim() !== "") {
-    const queryLower = q.toLowerCase().trim();
-    myApplications = myApplications.filter(
-      (item) =>
-        String(item.pitchTitle).toLowerCase().includes(queryLower) ||
-        String(item.role).toLowerCase().includes(queryLower) ||
-        String(item.message).toLowerCase().includes(queryLower)
-    );
+    const regex = { $regex: q.trim(), $options: "i" };
+    pipeline.push({
+      $match: {
+        $or: [{ title: regex }, { "joinRequests.role": regex }, { "joinRequests.message": regex }],
+      },
+    });
   }
 
-  myApplications.sort(
-    (a, b) =>
-      new Date(String(b.createdAt || 0)).getTime() -
-      new Date(String(a.createdAt || 0)).getTime()
+  pipeline.push(
+    {
+      $project: {
+        _id: 0,
+        requestId: "$joinRequests._id",
+        pitchId: "$_id",
+        pitchTitle: "$title",
+        category: 1,
+        pitchStatus: "$status",
+        role: "$joinRequests.role",
+        message: "$joinRequests.message",
+        status: "$joinRequests.status",
+        createdAt: "$joinRequests.createdAt",
+      },
+    },
+    {
+      $facet: {
+        metadata: [{ $count: "total" }],
+        data: [{ $sort: { createdAt: -1 } }, { $skip: skip }, { $limit: limit }],
+      },
+    }
   );
 
-  const total = myApplications.length;
+  const result = await pitchesCollection.aggregate(pipeline).toArray();
+
+  const total = result[0]?.metadata?.[0]?.total || 0;
   const totalPages = Math.ceil(total / limit) || 1;
-  const startIndex = (page - 1) * limit;
-  const paginatedData = myApplications.slice(startIndex, startIndex + limit);
+  const data = result[0]?.data || [];
 
   return {
     success: true,
@@ -298,17 +321,20 @@ export async function getUserJoinRequests(
     totalPages,
     currentPage: page,
     limit,
-    count: paginatedData.length,
-    data: paginatedData,
+    count: data.length,
+    data,
   };
 }
 
 export async function getOwnerJoinRequests(
   db: Db,
   ownerId: string,
-  status: string | undefined
+  status: string | undefined,
+  page: number,
+  limit: number
 ) {
   const matchStatus = status ? status.toUpperCase() : null;
+  const skip = (page - 1) * limit;
   const pitchesCollection = db.collection("pitches");
 
   const incomingRequests = await pitchesCollection
@@ -317,45 +343,76 @@ export async function getOwnerJoinRequests(
       { $unwind: "$joinRequests" },
       ...(matchStatus ? [{ $match: { "joinRequests.status": matchStatus } }] : []),
       {
-        $project: {
-          _id: "$joinRequests._id",
-          userId: "$joinRequests.userId",
-          applicantName: "$joinRequests.applicantName",
-          applicantEmail: "$joinRequests.applicantEmail",
-          role: "$joinRequests.role",
-          message: "$joinRequests.message",
-          status: "$joinRequests.status",
-          createdAt: "$joinRequests.createdAt",
-          pitchId: "$_id",
-          pitchTitle: "$title",
-          pitchCategory: "$category",
+        $facet: {
+          metadata: [{ $count: "total" }],
+          data: [
+            { $sort: { "joinRequests.createdAt": -1 } },
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $project: {
+                _id: "$joinRequests._id",
+                userId: "$joinRequests.userId",
+                applicantName: "$joinRequests.applicantName",
+                applicantEmail: "$joinRequests.applicantEmail",
+                role: "$joinRequests.role",
+                message: "$joinRequests.message",
+                status: "$joinRequests.status",
+                createdAt: "$joinRequests.createdAt",
+                pitchId: "$_id",
+                pitchTitle: "$title",
+                pitchCategory: "$category",
+              },
+            },
+          ],
         },
       },
     ])
     .toArray();
 
-  return { success: true, count: incomingRequests.length, data: incomingRequests };
+  const total = incomingRequests[0]?.metadata?.[0]?.total || 0;
+  const totalPages = Math.ceil(total / limit) || 1;
+  const data = incomingRequests[0]?.data || [];
+
+  return {
+    success: true,
+    total,
+    totalPages,
+    currentPage: page,
+    limit,
+    count: data.length,
+    data,
+  };
 }
 
 export async function getPitchById(db: Db, id: string) {
   const queryId = new ObjectId(id);
   const pitchesCollection = db.collection("pitches");
 
-  const pitches = await pitchesCollection
-    .aggregate([
-      { $match: { $or: [{ _id: queryId }, { workspaceId: queryId }] } },
-      ...MEMBER_LOOKUP_STAGES,
-    ])
+  let pitches = await pitchesCollection
+    .aggregate([{ $match: { _id: queryId } }, ...MEMBER_LOOKUP_STAGES])
     .toArray();
 
-  if (!pitches || pitches.length === 0) {
+  if (pitches.length === 0) {
+    pitches = await pitchesCollection
+      .aggregate([{ $match: { workspaceId: queryId } }, ...MEMBER_LOOKUP_STAGES])
+      .toArray();
+  }
+
+  if (pitches.length === 0) {
     throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
   }
 
   return pitches[0];
 }
 
-export async function updatePitch(db: Db, id: string, body: UpdatePitchBody) {
+export async function updatePitch(
+  db: Db,
+  id: string,
+  body: UpdatePitchBody,
+  userId?: string,
+  role?: string
+) {
   const parsedSkills = Array.isArray(body.requiredSkills)
     ? body.requiredSkills
     : String(body.requiredSkills || "")
@@ -364,6 +421,22 @@ export async function updatePitch(db: Db, id: string, body: UpdatePitchBody) {
         .filter(Boolean);
 
   const pitchesCollection = db.collection("pitches");
+
+  if (userId) {
+    const existing = await pitchesCollection.findOne(
+      { _id: new ObjectId(id) },
+      { projection: { createdBy: 1 } }
+    );
+    if (!existing) {
+      throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+    }
+    if (!isPitchOwner(existing, userId) && role !== "admin") {
+      throw new HttpError("Forbidden: only the pitch owner can update this pitch", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
+  }
 
   const result = await pitchesCollection.updateOne(
     { _id: new ObjectId(id) },
@@ -381,8 +454,25 @@ export async function updatePitch(db: Db, id: string, body: UpdatePitchBody) {
   return { success: true, modifiedCount: result.modifiedCount };
 }
 
-export async function deletePitch(db: Db, id: string) {
+export async function deletePitch(db: Db, id: string, userId?: string, role?: string) {
   const pitchesCollection = db.collection("pitches");
+
+  if (userId) {
+    const existing = await pitchesCollection.findOne(
+      { _id: new ObjectId(id) },
+      { projection: { createdBy: 1 } }
+    );
+    if (!existing) {
+      throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+    }
+    if (!isPitchOwner(existing, userId) && role !== "admin") {
+      throw new HttpError("Forbidden: only the pitch owner can delete this pitch", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
+  }
+
   const result = await pitchesCollection.deleteOne({ _id: new ObjectId(id) });
 
   if (result.deletedCount === 0) {
@@ -392,13 +482,23 @@ export async function deletePitch(db: Db, id: string) {
   return { success: true, message: "Pitch deleted successfully" };
 }
 
-export async function finalizePitch(db: Db, id: string) {
+export async function finalizePitch(db: Db, id: string, userId?: string, role?: string) {
   const pitchesCollection = db.collection("pitches");
   const workspacesCollection = db.collection("workspaces");
 
   const pitch = await pitchesCollection.findOne({ _id: new ObjectId(id) });
   if (!pitch) {
     throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  if (userId) {
+    const authorized = isPitchAuthorized(pitch, userId, role, true);
+    if (!authorized) {
+      throw new HttpError("Forbidden: only the creator, lead, or supervisor can finalize this pitch", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
   }
 
   const workspaceDoc = {
@@ -430,12 +530,28 @@ export async function finalizePitch(db: Db, id: string) {
   return { success: true, workspaceId: workspaceResult.insertedId };
 }
 
-export async function requestAction(db: Db, id: string, body: RequestActionBody) {
+export async function requestAction(
+  db: Db,
+  id: string,
+  body: RequestActionBody,
+  userId?: string,
+  role?: string
+) {
   const pitchesCollection = db.collection("pitches");
 
   const pitch = await pitchesCollection.findOne({ _id: new ObjectId(id) });
   if (!pitch) {
     throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+  }
+
+  if (userId) {
+    const authorized = isPitchAuthorized(pitch, userId, role, true);
+    if (!authorized) {
+      throw new HttpError("Forbidden: only the owner, lead, or supervisor can act on join requests", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
   }
 
   const targetRequest = (pitch.joinRequests || []).find(
@@ -556,31 +672,89 @@ export async function submitJoinRequest(
 export async function getJoinRequests(
   db: Db,
   pitchId: string,
-  status: string | undefined
+  status: string | undefined,
+  page: number,
+  limit: number
 ) {
+  const matchStatus = status ? status.toUpperCase() : null;
+  const skip = (page - 1) * limit;
   const pitchesCollection = db.collection("pitches");
-  const pitch = await pitchesCollection.findOne({ _id: new ObjectId(pitchId) });
+
+  const pitch = await pitchesCollection.findOne(
+    { _id: new ObjectId(pitchId) },
+    { projection: { title: 1, joinRequests: 1 } }
+  );
 
   if (!pitch) {
     throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
   }
 
-  let requests = pitch.joinRequests || [];
-  if (status) {
-    requests = requests.filter(
-      (r: { status: string }) => r.status === status.toUpperCase()
-    );
-  }
+  const result = await pitchesCollection
+    .aggregate([
+      { $match: { _id: new ObjectId(pitchId) } },
+      {
+        $project: {
+          title: 1,
+          joinRequests: {
+            $filter: {
+              input: "$joinRequests",
+              as: "r",
+              cond: matchStatus
+                ? { $eq: [{ $toUpper: "$$r.status" }, matchStatus] }
+                : true,
+            },
+          },
+        },
+      },
+      { $unwind: { path: "$joinRequests", preserveNullAndEmptyArrays: true } },
+      {
+        $facet: {
+          metadata: [{ $count: "total" }],
+          data: [
+            { $sort: { "joinRequests.createdAt": -1 } },
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $project: {
+                _id: "$joinRequests._id",
+                userId: "$joinRequests.userId",
+                applicantName: "$joinRequests.applicantName",
+                applicantEmail: "$joinRequests.applicantEmail",
+                role: "$joinRequests.role",
+                message: "$joinRequests.message",
+                status: "$joinRequests.status",
+                createdAt: "$joinRequests.createdAt",
+              },
+            },
+          ],
+        },
+      },
+    ])
+    .toArray();
+
+  const total = result[0]?.metadata?.[0]?.total || 0;
+  const totalPages = Math.ceil(total / limit) || 1;
+  const data = result[0]?.data || [];
 
   return {
     success: true,
     pitchTitle: pitch.title,
-    count: requests.length,
-    data: requests,
+    total,
+    totalPages,
+    currentPage: page,
+    limit,
+    count: data.length,
+    data,
   };
 }
 
-export async function acceptJoinRequest(db: Db, pitchId: string, requestId: string) {
+export async function acceptJoinRequest(
+  db: Db,
+  pitchId: string,
+  requestId: string,
+  userId?: string,
+  role?: string
+) {
   const pitchesCollection = db.collection("pitches");
   const usersCollection = db.collection("user");
 
@@ -594,6 +768,16 @@ export async function acceptJoinRequest(db: Db, pitchId: string, requestId: stri
       success: false,
       error: "Pitch or Request not found",
     });
+  }
+
+  if (userId) {
+    const authorized = isPitchAuthorized(pitch, userId, role, true);
+    if (!authorized) {
+      throw new HttpError("Forbidden: only the owner, lead, or supervisor can accept join requests", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
   }
 
   const requestObj = (pitch.joinRequests || []).find(
@@ -651,8 +835,31 @@ export async function acceptJoinRequest(db: Db, pitchId: string, requestId: stri
   };
 }
 
-export async function removeMember(db: Db, pitchId: string, memberUserId: string) {
+export async function removeMember(
+  db: Db,
+  pitchId: string,
+  memberUserId: string,
+  userId?: string,
+  role?: string
+) {
   const pitchesCollection = db.collection("pitches");
+
+  if (userId) {
+    const pitch = await pitchesCollection.findOne(
+      { _id: new ObjectId(pitchId) },
+      { projection: { createdBy: 1, supervisorId: 1, members: 1 } }
+    );
+    if (!pitch) {
+      throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+    }
+    const authorized = isPitchAuthorized(pitch, userId, role, true);
+    if (!authorized) {
+      throw new HttpError("Forbidden: only the owner, lead, or supervisor can remove members", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
+  }
 
   const result = await pitchesCollection.updateOne(
     { _id: new ObjectId(pitchId) },
@@ -678,9 +885,28 @@ export async function removeMember(db: Db, pitchId: string, memberUserId: string
 export async function assignSupervisor(
   db: Db,
   id: string,
-  body: AssignSupervisorBody
+  body: AssignSupervisorBody,
+  userId?: string,
+  role?: string
 ) {
   const pitchesCollection = db.collection("pitches");
+
+  if (userId) {
+    const pitch = await pitchesCollection.findOne(
+      { _id: new ObjectId(id) },
+      { projection: { createdBy: 1, supervisorId: 1, members: 1 } }
+    );
+    if (!pitch) {
+      throw new HttpError("Pitch not found", 404, { success: false, error: "Pitch not found" });
+    }
+    const authorized = isPitchAuthorized(pitch, userId, role, true);
+    if (!authorized) {
+      throw new HttpError("Forbidden: only the owner, lead, or supervisor can assign a supervisor", 403, {
+        success: false,
+        error: "Forbidden",
+      });
+    }
+  }
 
   let updateDoc: Record<string, unknown>;
 

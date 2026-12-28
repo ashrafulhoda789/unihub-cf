@@ -14,6 +14,9 @@ import { tasksRoute } from "./routes/tasks.route.js";
 import { curriculumRoute } from "./routes/curriculum.route.js";
 import { classroomRoute } from "./routes/classroom.route.js";
 import { chatRoute } from "./routes/chat.route.js";
+import { dashboardRoute } from "./routes/dashboard.route.js";
+import { ensureIndexes } from "./db/migrate.js";
+import { getDb } from "./db/client.js";
 
 const app = new Hono();
 
@@ -39,8 +42,19 @@ app.route("/api/workspaces", chatRoute);
 app.route("/api/tasks", tasksRoute);
 app.route("/api/curriculum-resources", curriculumRoute);
 app.route("/api/classroom-resources", classroomRoute);
+app.route("/api/dashboard", dashboardRoute);
 
 app.onError(errorHandler);
+
+// One-time index creation on cold start (idempotent, never runs per request).
+(async () => {
+  try {
+    const db = await getDb();
+    await ensureIndexes(db);
+  } catch (err) {
+    console.error("Startup index creation failed:", err);
+  }
+})();
 
 const port = env.PORT;
 serve({ fetch: app.fetch, port }, () => {
