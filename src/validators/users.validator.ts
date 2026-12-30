@@ -32,3 +32,13 @@ export function assertUserId(id: unknown, label = "User ID") {
   }
   return id;
 }
+
+// Additive helper: safe lookup ID validation supporting both ObjectId and string IDs (BetterAuth).
+export function parseLookupUserId(id: unknown, label = "User ID"): string {
+  if (typeof id !== "string" || id.trim() === "") {
+    throw new HttpError(`Invalid ${label}`, 400, { success: false, error: `Invalid ${label}` });
+  }
+  const trimmed = id.trim();
+  // Accept any non-empty string id (ObjectId or BetterAuth string id).
+  return trimmed;
+}
